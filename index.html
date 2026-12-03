@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>Robot Minero — Control y Gases (ESP32)</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">RM</div>
+      <div>
+        <h1>ROBOT MINERO</h1>
+        <p>Modo sin cámara · Control ESP32 y detección de gases</p>
+      </div>
+    </div>
+    <div class="status-group">
+      <span id="statusBadge" class="badge badge-off">● Desconectado</span>
+      <span id="statusText" class="status-sub">Esperando conexión...</span>
+    </div>
+  </header>
+
+  <main class="layout-grid">
+    <!-- Columna 1: Conexión ESP32 y actuadores -->
+    <section class="card">
+      <h2>CONEXIÓN ESP32</h2>
+      <label for="espIp">IP del ESP32 principal</label>
+      <input id="espIp" type="text" value="192.168.4.1" />
+      <button id="btnConnect" class="btn btn-green" type="button">CONECTAR AL ROBOT</button>
+
+      <hr class="sep" />
+
+      <h3>ACTUADORES AUXILIARES</h3>
+      <div class="aux-grid">
+        <button class="btn btn-sky" type="button" data-cmd="TOLVA_ABRIR">ABRIR TOLVA</button>
+        <button class="btn btn-sky" type="button" data-cmd="TOLVA_CERRAR">CERRAR TOLVA</button>
+        <button class="btn btn-sky" type="button" data-cmd="LUCES_ON">ENCENDER LUCES</button>
+        <button class="btn btn-sky" type="button" data-cmd="LUCES_OFF">APAGAR LUCES</button>
+      </div>
+    </section>
+
+    <!-- Columna 2: Control de movimiento -->
+    <section class="card">
+      <h2>CONTROL DEL CHASIS</h2>
+      <p class="hint">Mantén pulsado o usa WASD / Espacio</p>
+
+      <div class="dpad">
+        <button class="dpad-btn move-btn" type="button" data-dir="f" aria-label="Avanzar">▲</button>
+        <button class="dpad-btn move-btn" type="button" data-dir="l" aria-label="Izquierda">◄</button>
+        <button id="btnStop" class="dpad-btn stop-btn" type="button" data-dir="s" aria-label="Detener">■</button>
+        <button class="dpad-btn move-btn" type="button" data-dir="r" aria-label="Derecha">►</button>
+        <button class="dpad-btn move-btn" type="button" data-dir="b" aria-label="Retroceder">▼</button>
+      </div>
+
+      <div class="pwm-box">
+        <div class="pwm-top">
+          <label for="pwmSlider">Velocidad PWM</label>
+          <span id="pwmValue">210</span>
+        </div>
+        <input id="pwmSlider" type="range" min="0" max="255" value="210" />
+      </div>
+
+      <button id="btnEmergency" class="btn btn-red" type="button">PARADA DE EMERGENCIA</button>
+    </section>
+
+    <!-- Columna 3: Detección de gases y telemetría -->
+    <section class="card">
+      <div class="card-head-row">
+        <h2>DETECCIÓN DE GASES</h2>
+        <span id="sensorStatus" class="sensor-wait">ESPERANDO DATOS...</span>
+      </div>
+
+      <div class="gas-grid">
+        <div class="metric-card">
+          <span class="metric-label">MQ-4 / Metano</span>
+          <strong id="mq4Val" class="metric-value">--</strong>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">MQ-7 / Monóxido CO</span>
+          <strong id="mq7Val" class="metric-value">--</strong>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">MQ-135 / Calidad Aire</span>
+          <strong id="mq135Val" class="metric-value">--</strong>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Temperatura</span>
+          <strong id="tempVal" class="metric-value">-- °C</strong>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Pitch</span>
+          <strong id="pitchVal" class="metric-value">-- °</strong>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Roll</span>
+          <strong id="rollVal" class="metric-value">-- °</strong>
+        </div>
+      </div>
+
+      <div id="alertCard" class="alert-card">
+        <strong>Estado de alerta</strong>
+        <p id="alertMsg">Sin datos</p>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let ws = null;
+
+    const espIp = document.getElementById("espIp");
+    const btnConnect = document.getElementById("btnConnect");
+    const statusBadge = document.getElementById("statusBadge");
+    const statusText = document.getElementById("statusText");
+    const pwmSlider = document.getElementById("pwmSlider");
+    const pwmValue = document.getElementById("pwmValue");
+    const sensorStatus = document.getElementById("sensorStatus");
+    const alertCard = document.getElementById("alertCard");
+    const alertMsg = document.getElementById("alertMsg");
+
+    function updateConnectionUI(isConnected, message) {
+      if (isConnected) {
+        statusBadge.textContent = "● Conectado";
+        statusBadge.className = "badge badge-on";
+        btnConnect.textContent = "DESCONECTAR";
+      } else {
+        statusBadge.textContent = "● Desconectado";
+        statusBadge.className = "badge badge-off";
+        btnConnect.textContent = "CONECTAR AL ROBOT";
+      }
+      statusText.textContent = message;
+    }
+
+    function sendData(payload) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(payload));
+      }
+    }
+
+    btnConnect.addEventListener("click", () => {
+      const ip = espIp.value.trim();
+      if (!ip) return;
+
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close();
+        return;
+      }
+
+      updateConnectionUI(false, `Conectando a ws://${ip}:81...`);
+      ws = new WebSocket(`ws://${ip}:81`);
+
+      ws.onopen = () => updateConnectionUI(true, "Comunicación establecida");
+      ws.onclose = () => updateConnectionUI(false, "Conexión cerrada");
+      ws.onerror = () => updateConnectionUI(false, "Error al conectar con el ESP32");
+
+      ws.onmessage = (event) => {
+        try {
+          const d = JSON.parse(event.data);
+          sensorStatus.textContent = "DATOS EN VIVO";
+          sensorStatus.className = "sensor-live";
+
+          if (d.mq4 !== undefined) document.getElementById("mq4Val").textContent = d.mq4;
+          if (d.mq7 !== undefined) document.getElementById("mq7Val").textContent = d.mq7;
+          if (d.mq135 !== undefined) document.getElementById("mq135Val").textContent = d.mq135;
+          if (d.temp !== undefined) document.getElementById("tempVal").textContent = `${d.temp} °C`;
+          if (d.pitch !== undefined) document.getElementById("pitchVal").textContent = `${d.pitch} °`;
+          if (d.roll !== undefined) document.getElementById("rollVal").textContent = `${d.roll} °`;
+
+          if (d.alerta && String(d.alerta).trim() !== "") {
+            alertMsg.textContent = d.alerta;
+            alertCard.classList.add("alert-danger");
+          } else {
+            alertMsg.textContent = "Condiciones normales";
+            alertCard.classList.remove("alert-danger");
+          }
+        } catch (_) {
+          // Ignora tramas que no sean JSON
+        }
+      };
+    });
+
+    pwmSlider.addEventListener("input", () => {
+      pwmValue.textContent = pwmSlider.value;
+      sendData({ type: "pwm", value: Number(pwmSlider.value) });
+    });
+
+    document.querySelectorAll(".move-btn").forEach((btn) => {
+      const dir = btn.dataset.dir;
+      const press = (e) => {
+        e.preventDefault();
+        sendData({ type: "move", dir, pwm: Number(pwmSlider.value) });
+      };
+      const release = (e) => {
+        e.preventDefault();
+        sendData({ type: "move", dir: "s", pwm: 0 });
+      };
+
+      btn.addEventListener("pointerdown", press);
+      btn.addEventListener("pointerup", release);
+      btn.addEventListener("pointerleave", release);
+      btn.addEventListener("pointercancel", release);
+    });
+
+    document.getElementById("btnStop").addEventListener("click", () => {
+      sendData({ type: "move", dir: "s", pwm: 0 });
+    });
+
+    document.getElementById("btnEmergency").addEventListener("click", () => {
+      sendData({ type: "emergency", active: true });
+    });
+
+    document.querySelectorAll("[data-cmd]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        sendData({ type: "cmd", action: btn.dataset.cmd });
+      });
+    });
+
+    const keyMap = {
+      w: "f",
+      ArrowUp: "f",
+      s: "b",
+      ArrowDown: "b",
+      a: "l",
+      ArrowLeft: "l",
+      d: "r",
+      ArrowRight: "r"
+    };
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === " ") {
+        e.preventDefault();
+        sendData({ type: "move", dir: "s", pwm: 0 });
+        return;
+      }
+      const dir = keyMap[e.key] || keyMap[e.key.toLowerCase()];
+      if (dir && !e.repeat) {
+        sendData({ type: "move", dir, pwm: Number(pwmSlider.value) });
+      }
+    });
+
+    window.addEventListener("keyup", (e) => {
+      const dir = keyMap[e.key] || keyMap[e.key.toLowerCase()];
+      if (dir) {
+        sendData({ type: "move", dir: "s", pwm: 0 });
+      }
+    });
+  </script>
+</body>
+</html>
